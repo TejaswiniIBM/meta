@@ -17,8 +17,10 @@ if TOOLS_DIR not in sys.path:
 
 from create_trivy_json import map_severity, SEVERITY_ORDER
 from merge_vuln_sources import (
+    canonical_cve_id,
     choose_higher_severity,
     merge_cve_entries,
+    merge_n_datasets,
     merge_vuln_datasets,
     apply_exclusions_and_inclusions,
     atomic_write_json
@@ -212,6 +214,45 @@ class TestTrivyVulnIntegration(unittest.TestCase):
         merged = merge_vuln_datasets(osv_data, {})
         self.assertEqual(len(merged["bash"]["20230101000000"]["CVEs"]), 1)
         self.assertEqual(merged["bash"]["20230101000000"]["CVEs"][0]["id"], "CVE-2022-3715")
+
+    def test_merge_n_datasets_three_sources(self):
+        rel = "20230101000000"
+
+        def ds(cve):
+            return {"curl": {rel: {"release_name": "curl-7.88.0", "commit_sha": "abc", "CVEs": [cve]}}}
+
+        osv = ds({"id": "CVE-2023-0002", "details": "OSV text", "severity": "LOW"})
+        trivy = ds({"id": "CVE-2023-0002", "details": "T", "severity": "MEDIUM", "fixed_version": "7.88.1"})
+        nvd = ds({"id": "CVE-2023-0002", "details": "N", "severity": "CRITICAL"})
+
+        merged = merge_n_datasets([("osv", osv), ("trivy", trivy), ("nvd", nvd)])
+        cves = merged["curl"][rel]["CVEs"]
+        self.assertEqual(len(cves), 1)
+        self.assertEqual(cves[0]["source"], "osv,trivy,nvd")
+        self.assertEqual(cves[0]["severity"], "CRITICAL")
+        self.assertEqual(cves[0]["details"], "OSV text")
+        self.assertEqual(cves[0]["fixed_version"], "7.88.1")
+
+    def test_alias_dedupe_folds_advisory_ids_onto_cve(self):
+        rel = "20230101000000"
+        osv = {"curl": {rel: {"release_name": "r", "commit_sha": "c", "CVEs": [
+            {"id": "CVE-2023-0005", "details": "d", "severity": "HIGH"}]}}}
+        ghsa = {"curl": {rel: {"release_name": "r", "commit_sha": "c", "CVEs": [
+            {"id": "GHSA-xxxx-yyyy-zzzz", "aliases": ["CVE-2023-0005"],
+             "details": "g", "severity": "MEDIUM"}]}}}
+
+        merged = merge_n_datasets([("osv", osv), ("github", ghsa)])
+        cves = merged["curl"][rel]["CVEs"]
+        self.assertEqual(len(cves), 1)
+        self.assertEqual(cves[0]["id"], "CVE-2023-0005")
+        self.assertEqual(cves[0]["source"], "osv,github")
+        self.assertEqual(cves[0]["aliases"], ["GHSA-xxxx-yyyy-zzzz"])
+
+    def test_canonical_cve_id(self):
+        self.assertEqual(canonical_cve_id({"id": "cve-2023-0001"}), "CVE-2023-0001")
+        self.assertEqual(canonical_cve_id({"id": "GHSA-a", "aliases": ["CVE-2024-1234"]}), "CVE-2024-1234")
+        self.assertEqual(canonical_cve_id({"id": "DSA-1"}), "DSA-1")
+        self.assertIsNone(canonical_cve_id({}))
 
     def test_atomic_write_json(self):
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -2,25 +2,32 @@
 """
 zopen community Vulnerability Source Merger
 
-Merges vulnerability findings from multiple sources (OSV and Trivy) into a
-unified, deduplicated zopen_vulnerability.json file, applying repository
-inclusion and exclusion lists.
+Merges vulnerability findings from multiple sources (OSV, Trivy and any number
+of additional --source NAME=PATH datasets) into a unified, deduplicated
+zopen_vulnerability.json file, applying repository inclusion and exclusion
+lists.
 """
 
 import argparse
 import json
 import os
+import re
 import ssl
 import sys
 import tempfile
 import urllib.request
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 HEADER = """
 zopen community Vulnerability Source Merger
-Merges OSV and Trivy vulnerability datasets into a consolidated zopen_vulnerability.json.
+Merges OSV, Trivy and additional vulnerability datasets into a consolidated zopen_vulnerability.json.
 """
+
+CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+
+# Optional per-entry fields; when several sources provide one, the later source wins.
+OPTIONAL_FIELDS = ("package", "installed_version", "fixed_version")
 
 SEVERITY_ORDER = {
     "CRITICAL": 4,
@@ -62,6 +69,15 @@ def parse_args() -> argparse.Namespace:
         dest="include_file",
         default="meta/data/cve_include.json",
         help="Path to cve_include.json"
+    )
+    parser.add_argument(
+        "--source",
+        dest="extra_sources",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="Additional vulnerability dataset (path or URL) tagged with NAME, e.g. "
+             "--source nvd=nvd.json. May be repeated; merged after OSV and Trivy."
     )
     parser.add_argument(
         "--output-file",
@@ -122,78 +138,139 @@ def choose_higher_severity(sev1: Optional[str], sev2: Optional[str]) -> str:
     return s1 if score1 >= score2 else s2
 
 
+def canonical_cve_id(entry: Dict[str, Any]) -> Optional[str]:
+    """
+    Returns the ID used to deduplicate an entry across sources.
+
+    Non-CVE advisory IDs (GHSA-..., DSA-..., USN-..., RHSA-...) are folded onto
+    their CVE when the entry lists one in "aliases"; otherwise the ID is kept.
+    """
+    cve_id = entry.get("id")
+    if not cve_id:
+        return None
+    if CVE_RE.match(cve_id):
+        return cve_id.upper()
+    for alias in entry.get("aliases") or []:
+        if isinstance(alias, str) and CVE_RE.match(alias):
+            return alias.upper()
+    return cve_id
+
+
+def _source_names(entry: Dict[str, Any], default: str) -> List[str]:
+    """Splits an entry's comma-separated source field, falling back to the dataset name."""
+    raw = entry.get("source") or default
+    return [s.strip() for s in str(raw).split(",") if s.strip()]
+
+
+def merge_cve_list(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Combines same-CVE entries from several sources, given in priority order.
+
+    - severity: highest wins
+    - details/published: first non-empty wins
+    - package/installed_version/fixed_version: last non-empty wins
+    - source: ordered, de-duplicated, comma-separated
+    - aliases: union of all alias IDs, excluding the canonical ID
+    """
+    severity = "UNKNOWN"
+    merged: Dict[str, Any] = {
+        "id": canonical_cve_id(entries[0]),
+        "details": "",
+        "published": "",
+    }
+    sources: List[str] = []
+    aliases: List[str] = []
+
+    for entry in entries:
+        severity = choose_higher_severity(severity, entry.get("severity"))
+        if not merged["details"]:
+            merged["details"] = entry.get("details") or ""
+        if not merged["published"]:
+            merged["published"] = entry.get("published") or ""
+        for field in OPTIONAL_FIELDS:
+            if entry.get(field):
+                merged[field] = entry[field]
+        for src in _source_names(entry, ""):
+            if src not in sources:
+                sources.append(src)
+        candidates = list(entry.get("aliases") or [])
+        if entry.get("id") and entry["id"].upper() != merged["id"]:
+            candidates.append(entry["id"])
+        for alias in candidates:
+            if alias != merged["id"] and alias not in aliases:
+                aliases.append(alias)
+
+    merged["severity"] = severity
+    merged["source"] = ",".join(sources)
+    if aliases:
+        merged["aliases"] = aliases
+    return merged
+
+
 def merge_cve_entries(osv_cve: Dict[str, Any], trivy_cve: Dict[str, Any]) -> Dict[str, Any]:
     """Combines an OSV CVE entry and a Trivy CVE entry for the same ID."""
-    higher_sev = choose_higher_severity(osv_cve.get("severity"), trivy_cve.get("severity"))
-    details = osv_cve.get("details") or trivy_cve.get("details") or ""
-    published = osv_cve.get("published") or trivy_cve.get("published") or ""
+    osv_entry = dict(osv_cve)
+    trivy_entry = dict(trivy_cve)
+    osv_entry["source"] = "osv"
+    trivy_entry["source"] = "trivy"
+    return merge_cve_list([osv_entry, trivy_entry])
 
-    merged = {
-        "id": osv_cve.get("id") or trivy_cve.get("id"),
-        "details": details,
-        "published": published,
-        "severity": higher_sev,
-        "source": "osv,trivy"
-    }
 
-    # Add optional enrichment fields if present in Trivy
-    for field in ("package", "installed_version", "fixed_version"):
-        if field in trivy_cve and trivy_cve[field]:
-            merged[field] = trivy_cve[field]
-        elif field in osv_cve and osv_cve[field]:
-            merged[field] = osv_cve[field]
+def merge_n_datasets(
+    datasets: List[Tuple[str, Dict[str, Any]]]
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Merges any number of named datasets keyed by project -> release -> metadata & CVEs.
 
-    return merged
+    `datasets` is an ordered list of (source_name, data). Earlier sources take
+    priority for release_name/commit_sha/details/published.
+    """
+    merged_data: Dict[str, Dict[str, Any]] = defaultdict(dict)
+    all_projects: Set[str] = set()
+    for _, data in datasets:
+        all_projects |= set(data.keys())
+
+    for project in all_projects:
+        rel_keys: Set[str] = set()
+        for _, data in datasets:
+            rel_keys |= set(data.get(project, {}).keys())
+
+        for rel_key in rel_keys:
+            release_name = ""
+            commit_sha = ""
+            grouped: Dict[str, List[Dict[str, Any]]] = {}
+            order: List[str] = []
+
+            for name, data in datasets:
+                rel = data.get(project, {}).get(rel_key, {})
+                release_name = release_name or rel.get("release_name", "")
+                commit_sha = commit_sha or rel.get("commit_sha", "")
+                for cve in rel.get("CVEs", []):
+                    key = canonical_cve_id(cve)
+                    if not key:
+                        continue
+                    entry = dict(cve)
+                    entry["source"] = ",".join(_source_names(entry, name))
+                    if key not in grouped:
+                        grouped[key] = []
+                        order.append(key)
+                    grouped[key].append(entry)
+
+            merged_data[project][rel_key] = {
+                "release_name": release_name,
+                "commit_sha": commit_sha,
+                "CVEs": [merge_cve_list(grouped[key]) for key in order]
+            }
+
+    return merged_data
 
 
 def merge_vuln_datasets(
     osv_data: Dict[str, Any],
     trivy_data: Dict[str, Any]
 ) -> Dict[str, Dict[str, Any]]:
-    """Merges two vulnerability datasets keyed by project -> release -> metadata & CVEs."""
-    merged_data: Dict[str, Dict[str, Any]] = defaultdict(dict)
-    all_projects = set(osv_data.keys()) | set(trivy_data.keys())
-
-    for project in all_projects:
-        osv_releases = osv_data.get(project, {})
-        trivy_releases = trivy_data.get(project, {})
-        all_release_keys = set(osv_releases.keys()) | set(trivy_releases.keys())
-
-        for rel_key in all_release_keys:
-            osv_rel = osv_releases.get(rel_key, {})
-            trivy_rel = trivy_releases.get(rel_key, {})
-
-            release_name = osv_rel.get("release_name") or trivy_rel.get("release_name", "")
-            commit_sha = osv_rel.get("commit_sha") or trivy_rel.get("commit_sha", "")
-
-            osv_cves = {cve["id"]: dict(cve) for cve in osv_rel.get("CVEs", []) if "id" in cve}
-            trivy_cves = {cve["id"]: dict(cve) for cve in trivy_rel.get("CVEs", []) if "id" in cve}
-
-            merged_cves_map: Dict[str, Dict[str, Any]] = {}
-            all_cve_ids = set(osv_cves.keys()) | set(trivy_cves.keys())
-
-            for cve_id in all_cve_ids:
-                if cve_id in osv_cves and cve_id in trivy_cves:
-                    merged_cves_map[cve_id] = merge_cve_entries(osv_cves[cve_id], trivy_cves[cve_id])
-                elif cve_id in osv_cves:
-                    entry = dict(osv_cves[cve_id])
-                    if "source" not in entry:
-                        entry["source"] = "osv"
-                    merged_cves_map[cve_id] = entry
-                else:
-                    entry = dict(trivy_cves[cve_id])
-                    if "source" not in entry:
-                        entry["source"] = "trivy"
-                    merged_cves_map[cve_id] = entry
-
-            merged_list = list(merged_cves_map.values())
-            merged_data[project][rel_key] = {
-                "release_name": release_name,
-                "commit_sha": commit_sha,
-                "CVEs": merged_list
-            }
-
-    return merged_data
+    """Merges OSV and Trivy datasets (two-source wrapper around merge_n_datasets)."""
+    return merge_n_datasets([("osv", osv_data), ("trivy", trivy_data)])
 
 
 def apply_exclusions_and_inclusions(
@@ -310,8 +387,16 @@ def main() -> int:
     releases_json = load_json_data(args.releases_json, verbose=args.verbose) if args.releases_json else {}
     releases_data = releases_json.get("release_data", {}) if isinstance(releases_json, dict) else {}
 
-    # Merge OSV and Trivy
-    merged_data = merge_vuln_datasets(osv_data, trivy_data)
+    datasets: List[Tuple[str, Dict[str, Any]]] = [("osv", osv_data), ("trivy", trivy_data)]
+    for spec in args.extra_sources:
+        name, sep, path = spec.partition("=")
+        if not sep or not name.strip() or not path.strip():
+            print(f"Invalid --source '{spec}'; expected NAME=PATH", file=sys.stderr)
+            return 2
+        datasets.append((name.strip(), load_json_data(path.strip(), verbose=args.verbose)))
+
+    # Merge all sources
+    merged_data = merge_n_datasets(datasets)
 
     # Apply inclusions and exclusions
     final_data = apply_exclusions_and_inclusions(

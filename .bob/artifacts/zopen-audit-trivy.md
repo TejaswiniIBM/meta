@@ -18,13 +18,13 @@ Branch: `feature/trivy-zopen-audit`. Work done 2026-11-09 to 2026-11-10 (7 commi
 
 | Component | File | Purpose |
 |---|---|---|
-| Client | [`bin/zopen-audit`](../bin/zopen-audit) | New flags, local Trivy scan, Trivy auto-install, table output |
-| Server tool | [`tools/create_trivy_json.py`](../tools/create_trivy_json.py) | Scans each released commit with Trivy and writes zopen-schema JSON |
-| Server tool | [`tools/merge_vuln_sources.py`](../tools/merge_vuln_sources.py) | Merges OSV and Trivy data, then applies the exclude and include lists |
-| Tests | [`tools/tests/test_vuln_merge.py`](../tools/tests/test_vuln_merge.py) | 7 unit tests |
-| Suppressions | [`data/.trivyignore`](../data/.trivyignore) | Template for documented false-positive suppressions (no active rules yet) |
-| Doc tool | [`tools/create_vulnerability_doc.py`](../tools/create_vulnerability_doc.py) | Shows `(fixed in X)` in `Vulnerabilities.md` |
-| Docs | [`docs/Guides/ThePackageManager.md`](Guides/ThePackageManager.md), [`CHANGELOG.md`](../CHANGELOG.md), [`docs/Guides/TrivyTaskList.md`](Guides/TrivyTaskList.md) | User docs, changelog entry, task plan |
+| Client | [`bin/zopen-audit`](../../bin/zopen-audit) | New flags, local Trivy scan, Trivy auto-install, table output |
+| Server tool | [`tools/create_trivy_json.py`](../../tools/create_trivy_json.py) | Scans each released commit with Trivy and writes zopen-schema JSON |
+| Server tool | [`tools/merge_vuln_sources.py`](../../tools/merge_vuln_sources.py) | Merges OSV and Trivy data, then applies the exclude and include lists |
+| Tests | [`tools/tests/test_vuln_merge.py`](../../tools/tests/test_vuln_merge.py) | 10 unit tests |
+| Suppressions | [`data/.trivyignore`](../../data/.trivyignore) | Template for documented false-positive suppressions (no active rules yet) |
+| Doc tool | [`tools/create_vulnerability_doc.py`](../../tools/create_vulnerability_doc.py) | Shows `(fixed in X)` in `Vulnerabilities.md` |
+| Docs | [`docs/Guides/ThePackageManager.md`](../../docs/Guides/ThePackageManager.md), [`CHANGELOG.md`](../../CHANGELOG.md), [`TrivyTaskList.md`](TrivyTaskList.md) | User docs, changelog entry, task plan |
 
 ## 3. Architecture
 
@@ -178,9 +178,9 @@ These are worth stating when presenting.
    - The actual exit code is therefore 4.
 5. **Coverage depends on what Trivy can read.** The local scan uses `trivy fs` on the installed package directory. Findings depend on the manifests and metadata Trivy can detect there. The false-positive and false-negative rate has not been measured.
 6. **Docs lag the code.**
-   - [`ThePackageManager.md`](Guides/ThePackageManager.md) shows `--trivy` as opt-in, but Trivy is now on by default.
+   - [`ThePackageManager.md`](../../docs/Guides/ThePackageManager.md) shows `--trivy` as opt-in, but Trivy is now on by default.
    - The `printHelp()` text has no example for the Trivy flags.
-   - All boxes in [`TrivyTaskList.md`](Guides/TrivyTaskList.md) are still unchecked, although much of Track C is done.
+   - All boxes in [`TrivyTaskList.md`](TrivyTaskList.md) are still unchecked, although much of Track C is done.
    - The CHANGELOG entry sits under "February 2025".
 7. **Trivy version pinning and checksums** (task P0.1) are not done. Neither is the man page update.
 8. **Table layout.** Package names longer than 16 characters, and IDs longer than 20, break the column alignment.
