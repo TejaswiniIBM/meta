@@ -168,7 +168,14 @@ Each fetcher is a standalone `tools/fetch_<source>.py` that writes the standard 
 
   - End-to-end sample (OSV + Debian + NVD, then enrich): 900 CVEs across 77 packages, 877 with EPSS, 2 KEV, 9 with a public exploit. All 900 are rated `confidence: high` because `HIGH_CONFIDENCE_SOURCES` contains every enabled source. That makes the field unhelpful as a filter today; reconsider which sources count as high.
   - Debian still returns many `UNKNOWN` severities (421 of 629 are "not yet assigned"). They are not fixed up from NVD or EPSS data.
-- [ ] **7.4 End-to-end `zopen audit` run on z/OS** with the new JSON. Cannot be done here (no z/OS host). Only `sh -n` and `shellcheck` (no new warnings) were run on `bin/zopen-audit`, plus a `jq`/`awk` check on sample data.
+- [x] **7.4 End-to-end `zopen audit` run on z/OS** with the new JSON (run 2026-12-15 on the z/OS dev host, using real installed packages, `jq` 1.x and the real `curl`).
+  - Method: enriched a copy of `docs/api/zopen_vulnerability.json` (279 entries; all now carry `epss`), then ran a temporary copy of `bin/zopen-audit` with only `JSON_VULNERABILITIES_URL` changed to a `file://` path. The temporary copy was deleted afterwards; no repo files changed.
+  - Installed packages with CVEs in the data: `cmake` (1) and `vim` (3).
+  - Default output with the old JSON and the enriched JSON is byte-identical (35 lines, "4 vulnerabilities (1 low, 1 moderate, 2 high, 0 critical)"), so the additive fields do not change default output.
+  - `--show-epss --sort-epss` prints `[EPSS x%]` on all 4 findings, and within `vim` they are in descending order (0.44, 0.42, 0.33).
+  - `--kev-only` prints 0 findings, as expected: none of the 4 are in the KEV catalog.
+  - Not covered: the `[KEV]` tag on a real finding (no installed package has a KEV CVE), `--upgrade` / `--remove`, and `--trivy` against the live DB.
+  - Finding: Python on this host has no CA bundle, so `enrich_vulns.py` fails soft with `CERTIFICATE_VERIFY_FAILED` and adds nothing. Setting `SSL_CERT_FILE=<repo>/cacert.pem` fixes it. This does not affect the Linux CI runner.
 - [ ] **7.5 Staged rollout**: publish to a test release tag first, then switch `api-cache`. Needs maintainer access to the `zopencommunity/meta` releases; not done.
 
 ---
