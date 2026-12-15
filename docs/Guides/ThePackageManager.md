@@ -84,6 +84,18 @@ zopen audit --trivy --trivy-severity HIGH,CRITICAL
 zopen audit --trivy --trivy-offline
 ```
 
+Vulnerability data comes from several sources and findings are deduplicated by CVE ID. Use the following options to focus on the most urgent findings:
+
+```bash
+# Only vulnerabilities in the CISA Known Exploited Vulnerabilities (KEV) catalog
+zopen audit --kev-only
+
+# Show the EPSS exploit probability and list the most likely to be exploited first
+zopen audit --show-epss --sort-epss
+```
+
+Entries marked `[KEV]` are known to be exploited in the wild.
+
 ## Package Collisions with z/OS UNIX tools
 
 Packages such as `coreutils`, `gawk`, `sed`, `findutils`, `grep`, `diffutils`, `man-db` and `openssh` provide executables that collide with the z/OS UNIX tools under `/bin`.

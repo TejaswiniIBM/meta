@@ -34,6 +34,9 @@ Options:
   --trivy-only              run local Trivy scanner only (skip remote vulnerability cache).
   --trivy-severity <SEVS>   comma-separated severities for Trivy (default: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL).
   --trivy-offline           run Trivy in offline mode (skip vulnerability DB updates).
+  --kev-only                only report vulnerabilities in the CISA Known Exploited Vulnerabilities catalog.
+  --show-epss               show the EPSS exploit probability (when known) in the details column.
+  --sort-epss               sort the findings of each package by EPSS probability, highest first.
 
 Examples:
   zopen audit       check for vulnerabilities in all installed packages
@@ -53,6 +56,9 @@ use_trivy=true
 trivy_only=false
 trivy_severity="UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
 trivy_offline=false
+kev_only=false
+show_epss=false
+sort_epss=false
 
 while [ $# -gt 0 ]; do
   printVerbose "Parsing option: $1"
@@ -101,6 +107,15 @@ while [ $# -gt 0 ]; do
     ;;
   "--trivy-offline")
     trivy_offline=true
+    ;;
+  "--kev-only")
+    kev_only=true
+    ;;
+  "--show-epss")
+    show_epss=true
+    ;;
+  "--sort-epss")
+    sort_epss=true
     ;;
   "--debug")
     # shellcheck disable=SC2034
@@ -203,10 +218,14 @@ trivyScanPackage()
     return 1
   fi
 
-  # Emit the same 3-column TSV that the existing loop consumes: severity <TAB> id <TAB> details
+  # Emit the 5-column TSV that the loop consumes:
+  # severity <TAB> id <TAB> kev (0/1) <TAB> epss (percent, or "-") <TAB> details
+  # Trivy has no KEV or EPSS data, so those columns are "0" and "-".
   jq -r '.Results[]? | .Vulnerabilities[]?
          | [ (if .Severity == "UNKNOWN" then "LOW" else .Severity end),
              .VulnerabilityID,
+             "0",
+             "-",
              (.PkgName + " " + .InstalledVersion + ": " + (.Title // .Description // "")
               + (if .FixedVersion and .FixedVersion != "" then " (fixed in " + .FixedVersion + ")" else "" end) ) ]
          | @tsv' "${_out}" 2>/dev/null
@@ -279,7 +298,8 @@ while IFS= read -r repo; do
   # Fetch CVEs using the release timestamp from the vulnerabilities JSON if available
   cves=""
   if [ -n "${release}" ] && [ -n "${JSON_CVE_CACHE}" ] && [ -f "${JSON_CVE_CACHE}" ]; then
-    cves=$(jq -cr '.["'$repo'"] // {} | .["'$release'"] // {} | .CVEs? // [] | .[] | [.severity, .id, (if .fixed_version and .fixed_version != "" then .details + " (fixed in " + .fixed_version + ")" else .details end)] | @tsv' "$JSON_CVE_CACHE" 2>/dev/null)
+    # kev and epss are optional fields: they print as "0" and "-" when absent
+    cves=$(jq -cr '.["'$repo'"] // {} | .["'$release'"] // {} | .CVEs? // [] | .[] | [.severity, .id, (if .kev == true then "1" else "0" end), (if .epss != null then (((.epss * 10000 | round) / 100) | tostring) else "-" end), (if .fixed_version and .fixed_version != "" then .details + " (fixed in " + .fixed_version + ")" else .details end)] | @tsv' "$JSON_CVE_CACHE" 2>/dev/null)
   fi
 
   # Run local Trivy scan if enabled
@@ -287,10 +307,21 @@ while IFS= read -r repo; do
     trivy_cves=$(trivyScanPackage "${repo}" "${pkghome}")
     if [ -n "${trivy_cves}" ]; then
       if [ -n "${cves}" ]; then
-        cves=$(printf "%s\n%s\n" "${cves}" "${trivy_cves}" | sed '/^$/d' | sort -u)
+        cves=$(printf "%s\n%s\n" "${cves}" "${trivy_cves}" | sed '/^$/d')
       else
         cves="${trivy_cves}"
       fi
+    fi
+  fi
+
+  if [ -n "${cves}" ]; then
+    # Dedupe by CVE ID (column 2); the first entry wins, so the cache entry is kept over Trivy
+    cves=$(printf "%s\n" "${cves}" | awk -F'\t' '!seen[$2]++')
+    if $kev_only; then
+      cves=$(printf "%s\n" "${cves}" | awk -F'\t' '$3 == "1"')
+    fi
+    if $sort_epss && [ -n "${cves}" ]; then
+      cves=$(printf "%s\n" "${cves}" | sort -t "$(printf '\t')" -k4,4nr)
     fi
   fi
 
@@ -370,8 +401,14 @@ while IFS= read -r repo; do
   fi
 
   # Iterate through CVEs if any are found
-  while IFS="$(echo t | tr t \\t)" read -r severity id details; do
+  while IFS="$(echo t | tr t \\t)" read -r severity id kev epss details; do
     total_vulns=$((total_vulns + 1))
+    if [ "${epss}" != "-" ] && $show_epss; then
+      details="[EPSS ${epss}%] ${details}"
+    fi
+    if [ "${kev}" = "1" ]; then
+      details="[KEV] ${details}"
+    fi
     case "$severity" in
       "LOW")
         low_vulns=$((low_vulns + 1))

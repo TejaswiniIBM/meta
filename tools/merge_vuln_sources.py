@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-zopen community Vulnerability Source Merger
+zopen community Vulnerability Source Merger (Phase 5)
 
 Merges vulnerability findings from multiple sources (OSV, Trivy and any number
 of additional --source NAME=PATH datasets) into a unified, deduplicated
 zopen_vulnerability.json file, applying repository inclusion and exclusion
-lists.
+lists and multi-source conflict resolution.
 """
 
 import argparse
@@ -26,8 +26,7 @@ Merges OSV, Trivy and additional vulnerability datasets into a consolidated zope
 
 CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
 
-# Optional per-entry fields; when several sources provide one, the later source wins.
-OPTIONAL_FIELDS = ("package", "installed_version", "fixed_version")
+OPTIONAL_FIELDS = ("package", "installed_version", "cvss_score")
 
 SEVERITY_ORDER = {
     "CRITICAL": 4,
@@ -36,6 +35,8 @@ SEVERITY_ORDER = {
     "LOW": 1,
     "UNKNOWN": 0
 }
+
+HIGH_CONFIDENCE_SOURCES = {"osv", "trivy", "nvd", "debian", "ubuntu", "redhat", "github", "manual_include"}
 
 
 def parse_args() -> argparse.Namespace:
@@ -138,6 +139,41 @@ def choose_higher_severity(sev1: Optional[str], sev2: Optional[str]) -> str:
     return s1 if score1 >= score2 else s2
 
 
+def parse_version_tuple(v_str: str) -> Tuple[Any, ...]:
+    v_clean = re.sub(r"^[vV]", "", v_str.strip())
+    parts = re.split(r"([0-9]+|[^0-9.]+)", v_clean)
+    parsed = []
+    for p in parts:
+        if not p or p == ".":
+            continue
+        if p.isdigit():
+            parsed.append(int(p))
+        else:
+            parsed.append(p.lower())
+    return tuple(parsed)
+
+
+def compare_versions(v1: str, v2: str) -> int:
+    t1 = parse_version_tuple(v1)
+    t2 = parse_version_tuple(v2)
+    max_len = max(len(t1), len(t2))
+    for i in range(max_len):
+        part1 = t1[i] if i < len(t1) else 0
+        part2 = t2[i] if i < len(t2) else 0
+        if isinstance(part1, int) and isinstance(part2, int):
+            if part1 != part2:
+                return -1 if part1 < part2 else 1
+        elif isinstance(part1, str) and isinstance(part2, str):
+            if part1 != part2:
+                return -1 if part1 < part2 else 1
+        else:
+            s1 = str(part1)
+            s2 = str(part2)
+            if s1 != s2:
+                return -1 if s1 < s2 else 1
+    return 0
+
+
 def canonical_cve_id(entry: Dict[str, Any]) -> Optional[str]:
     """
     Returns the ID used to deduplicate an entry across sources.
@@ -162,48 +198,112 @@ def _source_names(entry: Dict[str, Any], default: str) -> List[str]:
     return [s.strip() for s in str(raw).split(",") if s.strip()]
 
 
+def calculate_confidence(sources: List[str]) -> str:
+    """Calculates confidence: 'high' (>=2 sources or known high-confidence source), 'medium', or 'low'."""
+    src_set = {s.lower() for s in sources}
+    if len(src_set) >= 2 or bool(src_set & HIGH_CONFIDENCE_SOURCES):
+        return "high"
+    return "medium"
+
+
 def merge_cve_list(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
-    Combines same-CVE entries from several sources, given in priority order.
+    Combines same-CVE entries from several sources.
 
-    - severity: highest wins
-    - details/published: first non-empty wins
-    - package/installed_version/fixed_version: last non-empty wins
+    Policy:
+    - severity: highest wins; per-source severity tracked in severity_sources
+    - details: longest/most descriptive non-empty string
+    - published: earliest non-empty date
+    - fixed_version: highest version among reported fixed versions
     - source: ordered, de-duplicated, comma-separated
+    - source_count: count of independent reporting sources
+    - confidence: high/medium/low indicator
     - aliases: union of all alias IDs, excluding the canonical ID
     """
+    canonical_id = canonical_cve_id(entries[0])
     severity = "UNKNOWN"
-    merged: Dict[str, Any] = {
-        "id": canonical_cve_id(entries[0]),
-        "details": "",
-        "published": "",
-    }
+    details = ""
+    published = ""
+    fixed_version = ""
     sources: List[str] = []
     aliases: List[str] = []
+    severity_sources: Dict[str, str] = {}
+    references: List[str] = []
+
+    merged: Dict[str, Any] = {
+        "id": canonical_id,
+    }
 
     for entry in entries:
-        severity = choose_higher_severity(severity, entry.get("severity"))
-        if not merged["details"]:
-            merged["details"] = entry.get("details") or ""
-        if not merged["published"]:
-            merged["published"] = entry.get("published") or ""
+        entry_sev = (entry.get("severity") or "UNKNOWN").strip().upper()
+        severity = choose_higher_severity(severity, entry_sev)
+
+        # Track per-source severities
+        for src in _source_names(entry, ""):
+            if src:
+                severity_sources[src] = entry_sev
+
+        # Details: select longest / most informative description
+        entry_details = (entry.get("details") or "").strip()
+        if len(entry_details) > len(details):
+            details = entry_details
+
+        # Published date: earliest non-empty date
+        entry_pub = (entry.get("published") or "").strip()
+        if entry_pub:
+            if not published or entry_pub < published:
+                published = entry_pub
+
+        # Fixed version: highest version
+        entry_fixed = (entry.get("fixed_version") or "").strip()
+        if entry_fixed:
+            if not fixed_version:
+                fixed_version = entry_fixed
+            elif compare_versions(entry_fixed, fixed_version) > 0:
+                fixed_version = entry_fixed
+
+        # Optional single-value fields (e.g. package, installed_version, cvss_score)
         for field in OPTIONAL_FIELDS:
             if entry.get(field):
                 merged[field] = entry[field]
+
+        # Sources
         for src in _source_names(entry, ""):
             if src not in sources:
                 sources.append(src)
+
+        # Aliases
         candidates = list(entry.get("aliases") or [])
-        if entry.get("id") and entry["id"].upper() != merged["id"]:
+        if entry.get("id") and entry["id"].upper() != canonical_id:
             candidates.append(entry["id"])
         for alias in candidates:
-            if alias != merged["id"] and alias not in aliases:
+            if alias != canonical_id and alias not in aliases:
                 aliases.append(alias)
 
+        # References
+        for ref in entry.get("references") or []:
+            if ref not in references:
+                references.append(ref)
+
+    merged["details"] = details
+    merged["published"] = published
     merged["severity"] = severity
     merged["source"] = ",".join(sources)
+    merged["source_count"] = len(sources)
+    merged["confidence"] = calculate_confidence(sources)
+
+    if fixed_version:
+        merged["fixed_version"] = fixed_version
     if aliases:
         merged["aliases"] = aliases
+    if references:
+        merged["references"] = references
+
+    if len(severity_sources) > 1:
+        merged["severity_sources"] = severity_sources
+        if len(set(severity_sources.values())) > 1:
+            merged["severity_conflict"] = True
+
     return merged
 
 
@@ -222,8 +322,7 @@ def merge_n_datasets(
     """
     Merges any number of named datasets keyed by project -> release -> metadata & CVEs.
 
-    `datasets` is an ordered list of (source_name, data). Earlier sources take
-    priority for release_name/commit_sha/details/published.
+    `datasets` is an ordered list of (source_name, data).
     """
     merged_data: Dict[str, Dict[str, Any]] = defaultdict(dict)
     all_projects: Set[str] = set()
@@ -281,8 +380,6 @@ def apply_exclusions_and_inclusions(
     verbose: bool = False
 ) -> Dict[str, Dict[str, Any]]:
     """Applies exclude rules and include rules against the merged vulnerability dataset."""
-    # Build release timestamp to version map and release name maps
-    # exclude_json format: { "pkg": [ { "id": "CVE-...", "versions": ["1.0", "1.1"] } ] }
     filtered_data: Dict[str, Dict[str, Any]] = defaultdict(dict)
 
     # Build lookup table for package versions per release timestamp and name
@@ -298,7 +395,7 @@ def apply_exclusions_and_inclusions(
                 if rel_name:
                     pkg_release_version_map[pkg][rel_name] = version
 
-    # 1. Apply exclusions
+    # 1. Apply exclusions (supports canonical ID and alias matching)
     for project, releases in vuln_data.items():
         exclude_rules = exclude_json.get(project, [])
         for rel_ts, rel_info in releases.items():
@@ -310,12 +407,15 @@ def apply_exclusions_and_inclusions(
 
             filtered_cves = []
             for cve in cves:
-                cve_id = cve.get("id")
+                cve_id = cve.get("id", "")
+                aliases = set(cve.get("aliases", []))
+                all_ids = {cve_id} | aliases
+
                 excluded = False
                 for rule in exclude_rules:
-                    if rule.get("id") == cve_id:
+                    rule_id = rule.get("id")
+                    if rule_id in all_ids:
                         rule_versions = set(rule.get("versions", []))
-                        # If versions list is specified, check version match; if empty or version matches, exclude
                         if not rule_versions or version in rule_versions:
                             excluded = True
                             if verbose:
@@ -332,7 +432,6 @@ def apply_exclusions_and_inclusions(
                 }
 
     # 2. Apply inclusions
-    # include_json format: { "pkg": [ { "id": "CVE-...", "details": "...", "severity": "HIGH", "versions": ["1.0"] } ] }
     for project, include_rules in include_json.items():
         for rule in include_rules:
             cve_id = rule.get("id")
@@ -344,7 +443,6 @@ def apply_exclusions_and_inclusions(
                 rel_name = rel_info.get("release_name", "")
                 version = pkg_release_version_map.get(project, {}).get(rel_ts) or pkg_release_version_map.get(project, {}).get(rel_name, "")
                 if not rule_versions or version in rule_versions:
-                    # Check if already present
                     existing_ids = {c["id"] for c in rel_info["CVEs"]}
                     if cve_id not in existing_ids:
                         if verbose:
@@ -353,7 +451,9 @@ def apply_exclusions_and_inclusions(
                             "id": cve_id,
                             "details": details,
                             "severity": severity,
-                            "source": "manual_include"
+                            "source": "manual_include",
+                            "source_count": 1,
+                            "confidence": "high",
                         })
 
     # Clean up empty release entries if CVE list is empty
@@ -367,7 +467,6 @@ def apply_exclusions_and_inclusions(
 
 
 def atomic_write_json(file_path: str, data: Any) -> None:
-    """Atomically writes JSON to the destination path."""
     dest_dir = os.path.dirname(os.path.abspath(file_path))
     os.makedirs(dest_dir, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=dest_dir, delete=False, encoding="utf-8") as tf:

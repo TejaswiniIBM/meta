@@ -26,6 +26,10 @@ UpdateGithub() {
   multi-gitter --config ./cicd/multi-gitter-config run ./bulk-utils/enable_disabled_workflow.sh
 }
 
+# Vulnerability JSON generation (GenerateVulnerabilityJson)
+# shellcheck source=cicd/generate_vulnerability_json.sh
+source "${SCRIPT_DIR}/generate_vulnerability_json.sh"
+
 UpdateApiCaches() {
   echo "=== Generating Nightly API Metadata Caches ==="
   mkdir -p docs/api
@@ -50,6 +54,20 @@ UpdateApiCaches() {
   fi
   RELEASE_TAG="${RELEASE_TAG:-api-cache}"
 
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "ERROR: 'gh' CLI is required to upload release assets to GitHub."
+    exit 1
+  fi
+
+  # 3. Regenerate the vulnerability JSON. On failure the previously published
+  #    asset is kept and the checked-in copy is not uploaded.
+  VULN_JSON_OK=false
+  if GenerateVulnerabilityJson; then
+    VULN_JSON_OK=true
+  else
+    echo "WARNING: Skipping zopen_vulnerability.json upload; previous release asset is kept." >&2
+  fi
+
   API_FILES=(
     "docs/api/zopen_files.json"
     "docs/api/zopen_files.json.sha256"
@@ -57,13 +75,8 @@ UpdateApiCaches() {
   if [ -f "docs/vulnerabilities_rss.xml" ]; then
     API_FILES+=("docs/vulnerabilities_rss.xml")
   fi
-  if [ -f "docs/api/zopen_vulnerability.json" ]; then
+  if [ "${VULN_JSON_OK}" = true ] && [ -f "docs/api/zopen_vulnerability.json" ]; then
     API_FILES+=("docs/api/zopen_vulnerability.json")
-  fi
-
-  if ! command -v gh >/dev/null 2>&1; then
-    echo "ERROR: 'gh' CLI is required to upload release assets to GitHub."
-    exit 1
   fi
 
   echo "=== Uploading API metadata to GitHub Release '${RELEASE_TAG}' in ${GITHUB_REPO} ==="

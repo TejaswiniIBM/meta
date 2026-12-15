@@ -1,0 +1,6 @@
+# Python dependencies for tools/create_cve_json.py (OSV fetcher).
+# merge_vuln_sources.py, enrich_vulns.py and create_trivy_json.py use only the
+# standard library. Install with: pip install -r tools/requirements-vuln.txt
+aiohttp==3.14.5
+certifi==2026.11.20
+cvsslib==1.0.0

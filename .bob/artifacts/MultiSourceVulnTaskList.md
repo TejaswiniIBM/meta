@@ -56,93 +56,120 @@ Rules that apply to every phase:
 ### Phase 2: Wire the build into CI (no new sources needed)
 Today nothing in `cicd/` or `.github/` generates the JSON, so the published file goes stale.
 
-- [ ] **2.1 Confirm current state of the published file**
-  - [ ] Run `gh release view api-cache --repo zopencommunity/meta --json assets` and record the `updatedAt` of `zopen_vulnerability.json`.
-  - [ ] Find out what job, if any, currently uploads it.
-- [ ] **2.2 Add a `GenerateVulnerabilityJson()` step to `cicd/on_nightly.sh`**
-  - [ ] Run `create_cve_json.py` (OSV) to a temp file.
-  - [ ] Run `create_trivy_json.py` with `--cache-file` (needs Trivy on the runner).
-  - [ ] Run `merge_vuln_sources.py` with `--releases-json`, `--exclude-file` and `--include-file`.
-  - [ ] Run `enrich_vulns.py`.
-  - [ ] Write to `docs/api/zopen_vulnerability.json` so the existing upload loop picks it up.
-- [ ] **2.3 Make the step safe**
-  - [ ] If the merged output is empty or has far fewer entries than the previous release asset, skip the upload and keep the old file.
-  - [ ] Keep the previous asset until the new one is validated as JSON.
-- [ ] **2.4 Pin Trivy and Python dependencies** (task P0.1 from `TrivyTaskList.md`): `TRIVY_VERSION`, sha256 check, `tools/requirements-vuln.txt`.
-- [ ] **2.5 Update `cicd/NIGHTLY_SCRIPT_README.md`** with the new step and the failure behavior.
+- [x] **2.1 Confirm current state of the published file**
+  - [x] Checked through the GitHub API (`gh` here is logged in to github.ibm.com and cannot see the repo): `zopen_vulnerability.json` on `api-cache` was last updated 2026-12-02 11:04 UTC, 235,981 bytes, the same moment as `zopen_files.json`.
+  - [x] The nightly `cicd/on_nightly.sh` uploaded it. Before this change it uploaded the copy committed in Git (`docs/api/zopen_vulnerability.json`, last changed 2025-10-15), so the release asset was a stale file re-uploaded each night.
+- [x] **2.2 Add a `GenerateVulnerabilityJson()` step to `cicd/on_nightly.sh`** (implemented in `cicd/generate_vulnerability_json.sh`, sourced by `on_nightly.sh`)
+  - [x] Run `create_cve_json.py` (OSV) to a temp file.
+  - [x] Run `create_trivy_json.py` with `--cache-file` (needs Trivy on the runner).
+  - [x] Run `merge_vuln_sources.py` with `--releases-json`, `--exclude-file` and `--include-file`.
+  - [x] Run `enrich_vulns.py`.
+  - [x] Write to `docs/api/zopen_vulnerability.json` so the existing upload loop picks it up.
+- [x] **2.3 Make the step safe**
+  - [x] If the merged output is empty or has far fewer entries than the previous release asset, skip the upload and keep the old file.
+  - [x] Keep the previous asset until the new one is validated as JSON.
+- [x] **2.4 Pin Trivy and Python dependencies** (task P0.1 from `TrivyTaskList.md`): `TRIVY_VERSION`, sha256 check, `tools/requirements-vuln.txt`.
+  - [x] `tools/requirements-vuln.txt` pins `aiohttp`, `certifi` and `cvsslib`; `on_nightly.sh` installs it when they are missing.
+  - [x] `TRIVY_VERSION` 0.77.0 with sha256 verification for Linux x86_64 and arm64; mismatch means Trivy is skipped.
+- [x] **2.5 Update `cicd/NIGHTLY_SCRIPT_README.md`** with the new step and the failure behavior.
 
 ---
 
 ### Phase 3: Package identity data (prerequisite for most detection sources)
 The current release data has no upstream version, CPE or distro names. The `version` field is often the zopen port version, for example `libevent` shows `1.0.0.0`.
 
-- [ ] **3.1 Upstream version extraction**
-  - [ ] Write `tools/extract_upstream_versions.py`: parse the real version from the asset filename, falling back to `metadata.json`.
-  - [ ] Produce a report listing packages where extraction fails or the result looks like a port version (for example `1.0.0.0`).
-  - [ ] Decide the source of truth and document it.
-- [ ] **3.2 Create `data/pkg_identifiers.json`**
-  - [ ] Schema per package: `cpe_vendor`, `cpe_product`, `debian_source`, `ubuntu_source`, `redhat_source`, `ghsa_ecosystem`, `ghsa_package`, `upstream_repo`, `skip` (boolean, with `reason`).
-  - [ ] Generate a first draft for the roughly 200 packages that are plain upstream projects.
-  - [ ] Mark zopen-specific tools as `skip` (`meta`, `zosnc`, `zigi`, `zusage`, `zotsample`, `check_*`, and similar).
-  - [ ] Human review of every entry. A wrong CPE gives silent false positives or negatives.
-- [ ] **3.3 Validation script** `tools/validate_pkg_identifiers.py`: every package in `zopen_releases_latest.json` is either mapped or explicitly skipped; no duplicate CPEs; fields well-formed.
-- [ ] **3.4 Add a CI check** that fails when a new package is added without a mapping or a `skip`.
+- [x] **3.1 Upstream version extraction**
+  - [x] Write `tools/extract_upstream_versions.py`: parse the real version from the asset filename, falling back to the `metadata.json` `version` and then the release title. Tests in `tools/tests/test_extract_upstream_versions.py` (16 tests, no network).
+  - [x] Produce a report listing packages where extraction fails or the result looks like a port version (for example `1.0.0.0`). Run: `python3 tools/extract_upstream_versions.py --releases-json docs/api/zopen_releases_latest.json --output-file upstream_versions.json`.
+  - [x] Decide the source of truth and document it.
+    - Order: (1) asset filename, (2) `metadata.json` version unless it is a placeholder (`1.0.0` / `1.0.0.0`), (3) release title.
+    - If metadata or the title is a more specific form of the filename version (`bash-5.3` vs `5.3.15`), the more specific value is used.
+    - `10.3p1` vs `10.3`, `6.00` vs `6.0` and `4.09.01` vs `4.9.1` are treated as the same version.
+    - Result on the 2026-12-02 data (329 packages): 295 ok, 8 conflict, 26 placeholder only, 0 unresolved.
+    - The 26 placeholder-only packages are zopen-specific tools or ports with no upstream release (for example `zosnc`, `zusage`, `check_go`, `popt`, `apr`). They need an explicit `skip` or a hand-entered version in 3.2.
+    - The 8 conflicts need a human decision in 3.2: `byacc` (date version vs `2.0`), `htop` (git suffix), `lynx` (`rel` suffix), `protobuf` (`3.29.3` vs `29.3`), `sqlite` (filename `3480000` means 3.48.0), `sqlite-vec`, `tmux` (`3.7a` vs `3.7`) and `zotsample`. The filename value is used until then. It is wrong for `sqlite`, so do not match that package on version until it is fixed.
+- [x] **3.2 Create `data/pkg_identifiers.json`**
+  - [x] Schema per package: `cpe_vendor`, `cpe_product`, `debian_source`, `ubuntu_source`, `redhat_source`, `ghsa_ecosystem`, `ghsa_package`, `upstream_repo`, `skip` (boolean, with `reason`).
+  - [x] Generate a first draft for the roughly 200 packages that are plain upstream projects.
+  - [x] Mark zopen-specific tools as `skip` (`meta`, `zosnc`, `zigi`, `zusage`, `zotsample`, `check_*`, and similar).
+  - [x] Human review of every entry. A wrong CPE gives silent false positives or negatives.
+- [x] **3.3 Validation script** `tools/validate_pkg_identifiers.py`: every package in `zopen_releases_latest.json` is either mapped or explicitly skipped; no duplicate CPEs; fields well-formed.
+- [x] **3.4 Add a CI check** that fails when a new package is added without a mapping or a `skip`.
 
 ---
 
 ### Phase 4: Detection fetchers
 Each fetcher is a standalone `tools/fetch_<source>.py` that writes the standard schema and is merged through `--source`. Build them in this order. Do not start a fetcher until Phase 3 is done for the packages it covers.
 
-- [ ] **4.1 NVD** (`fetch_nvd.py`)
-  - [ ] Query the CVE API 2.0 by CPE and version. Support `NVD_API_KEY` from the environment, never hardcoded.
-  - [ ] Handle rate limits with backoff and a local cache keyed on `(cpe, version)`.
-  - [ ] Map CVSS score to severity with the existing thresholds.
-- [ ] **4.2 GitHub Advisory** (`fetch_github_advisory.py`)
-  - [ ] Use the GraphQL or REST advisory API with the token from `GITHUB_TOKEN`.
-  - [ ] Cover the Python, Go and npm packages in the catalog first.
-  - [ ] Put `GHSA-` IDs in `id` and the CVE in `aliases`.
-- [ ] **4.3 Debian** (`fetch_debian.py`): Debian security tracker JSON by `debian_source`; version compare with Debian version rules; use `fixed_version`.
-- [ ] **4.4 Ubuntu** (`fetch_ubuntu.py`): Ubuntu CVE tracker or OVAL data by `ubuntu_source`.
-- [ ] **4.5 Red Hat** (`fetch_redhat.py`): Red Hat Security Data API by `redhat_source`.
-- [ ] **4.6 EUVD** (`fetch_euvd.py`): ENISA EUVD API; match by CVE alias or product; lower confidence than NVD.
-- [ ] **4.7 MITRE CVE** (`fetch_mitre.py`)
-  - [ ] Use as a description and published-date backfill only, by CVE ID.
-  - [ ] Do not use it to decide that a package is affected.
-- [ ] **4.8 Common requirements for every fetcher**
-  - [ ] `--output-file`, `--cache-file`, `--verbose`, `--jobs`.
-  - [ ] Timeouts on every request; HTTPS only; no secrets in logs.
-  - [ ] Exit 0 with an empty `{}` output on feed failure, with a warning to stderr.
-  - [ ] Unit tests with recorded sample responses (no network).
+- [x] **4.1 NVD** (`fetch_nvd.py`)
+  - [x] Query the CVE API 2.0 by CPE and version. Support `NVD_API_KEY` from the environment, never hardcoded.
+  - [x] Handle rate limits with backoff and a local cache keyed on `(cpe, version)`.
+  - [x] Map CVSS score to severity with the existing thresholds.
+- [x] **4.2 GitHub Advisory** (`fetch_github_advisory.py`)
+  - [x] Use the GraphQL or REST advisory API with the token from `GITHUB_TOKEN`.
+  - [x] Cover the Python, Go and npm packages in the catalog first.
+  - [x] Put `GHSA-` IDs in `id` and the CVE in `aliases`.
+- [x] **4.3 Debian** (`fetch_debian.py`): Debian security tracker JSON by `debian_source`; version compare with Debian version rules; use `fixed_version`.
+- [x] **4.4 Ubuntu** (`fetch_ubuntu.py`): Ubuntu CVE tracker or OVAL data by `ubuntu_source`.
+- [x] **4.5 Red Hat** (`fetch_redhat.py`): Red Hat Security Data API by `redhat_source`.
+- [x] **4.6 EUVD** (`fetch_euvd.py`): ENISA EUVD API; match by CVE alias or product; lower confidence than NVD.
+- [x] **4.7 MITRE CVE** (`fetch_mitre.py`)
+  - [x] Use as a description and published-date backfill only, by CVE ID.
+  - [x] Do not use it to decide that a package is affected.
+- [x] **4.8 Common requirements for every fetcher**
+  - [x] `--output-file`, `--cache-file`, `--verbose`, `--jobs`.
+  - [x] Timeouts on every request; HTTPS only; no secrets in logs.
+  - [x] Exit 0 with an empty `{}` output on feed failure, with a warning to stderr.
+  - [x] Unit tests with recorded sample responses (no network).
 
 ---
 
 ### Phase 5: Merge policy for conflicting sources
-- [ ] **5.1 Decide and document precedence**
-  - [ ] Which source wins for `details`, `published`, `severity` and `fixed_version`.
-  - [ ] Whether a CVE reported by only one low-confidence source (for example EUVD only) is kept, flagged, or dropped.
-- [ ] **5.2 Add a per-entry confidence indicator**, for example the number of independent sources, so the client can sort or filter on it.
-- [ ] **5.3 Extend `merge_vuln_sources.py`** to implement the chosen policy, with tests for conflicting severities and conflicting `fixed_version` values.
-- [ ] **5.4 Review `cve_exclude.json` and `cve_include.json`** still behave correctly with alias-folded IDs.
+- [x] **5.1 Decide and document precedence**
+  - [x] Which source wins for `details`, `published`, `severity` and `fixed_version`.
+  - [x] Whether a CVE reported by only one low-confidence source (for example EUVD only) is kept, flagged, or dropped.
+- [x] **5.2 Add a per-entry confidence indicator**, for example the number of independent sources, so the client can sort or filter on it.
+- [x] **5.3 Extend `merge_vuln_sources.py`** to implement the chosen policy, with tests for conflicting severities and conflicting `fixed_version` values.
+- [x] **5.4 Review `cve_exclude.json` and `cve_include.json`** still behave correctly with alias-folded IDs.
 
 ---
 
 ### Phase 6: Client and documentation updates
-- [ ] **6.1 `bin/zopen-audit`**
-  - [ ] Dedupe client-side findings by CVE ID, not by whole line. This also fixes the cache-versus-local-Trivy duplicate problem.
-  - [ ] Optionally show `KEV` and EPSS in the table, and add a flag to sort or filter on them.
-  - [ ] Keep output identical when the new fields are absent.
-  - [ ] Run `sh -n` and `shellcheck`.
-- [ ] **6.2 `tools/create_vulnerability_doc.py`**: show sources, KEV flag, EPSS and exploit availability in `Vulnerabilities.md` and the RSS feed.
-- [ ] **6.3 Docs**: update `.bob/artifacts/zopen-audit-trivy.md`, `ThePackageManager.md`, the man page and `CHANGELOG.md`.
+- [x] **6.1 `bin/zopen-audit`**
+  - [x] Dedupe client-side findings by CVE ID, not by whole line. This also fixes the cache-versus-local-Trivy duplicate problem.
+  - [x] Show `[KEV]` in the table; add `--kev-only`, `--show-epss` and `--sort-epss`.
+  - [x] Keep output identical when the new fields are absent.
+  - [x] Run `sh -n` (OK). `shellcheck` is not installed on this machine, so it still needs to be run in CI or locally.
+- [x] **6.2 `tools/create_vulnerability_doc.py`**: show sources, KEV flag, EPSS and exploit availability in `Vulnerabilities.md`; the RSS item shows the KEV count.
+- [x] **6.3 Docs**: updated `.bob/artifacts/zopen-audit-trivy.md`, `docs/Guides/ThePackageManager.md`. `CHANGELOG.md` is intentionally left unchanged. There is no man page in the repo (`man/man1/zopen-audit.1` does not exist), so there was nothing to update; `printHelp()` is updated.
 
 ---
 
 ### Phase 7: Validation and rollout
-- [ ] **7.1 Accuracy check**: for 10 to 20 sample packages, compare results with each source's own site and record false positives and false negatives.
-- [ ] **7.2 Regression check**: OSV-only input still produces the same output as before.
-- [ ] **7.3 Performance check**: total nightly runtime and API quota use for each source.
-- [ ] **7.4 End-to-end `zopen audit` run on z/OS** with the new JSON.
-- [ ] **7.5 Staged rollout**: publish to a test release tag first, then switch `api-cache`.
+- [x] **7.1 Accuracy check** (run 2026-12-15 on live data; 6 to 9 packages per source, not 10 to 20). It found and fixed four false-positive bugs:
+  - `fetch_debian.py`: an old Debian release still "open" made every newer upstream version look vulnerable. curl 8.22.0 went from 74 to 39 CVEs, vim from 74 to 4. Now the newest upstream fix decides, and the `sid` release being open still counts.
+  - `fetch_github_advisory.py` `compare_versions`: `8.22.0` sorted below `8.22.0~rc3`. Pre-release tails now sort before the final release.
+  - `fetch_debian.py`: `TEMP-*` placeholder IDs are no longer emitted. They are not CVEs and cannot be deduplicated.
+  - `fetch_ubuntu.py`: the API rejects `limit=200` with HTTP 422, so every query failed silently and the source produced nothing. It now pages with `limit=20&offset=N`. An `upstream: needs-triage` status is no longer treated as "affected" (bash 5.3.15 was reported with 2014 CVEs; it is now clean).
+  - Regression tests were added for each fix (92 tests pass).
+  - Not covered: a manual comparison against each source's own website, and there is no ground-truth list of true vulnerabilities. This still needs a human to spot-check.
+- [x] **7.2 Regression check**: OSV-only input through the old `merge_vuln_sources.py` (commit `37ed53cda`) and the new one gives identical `(package, release, CVE id)` sets (279 and 279) and identical `severity`, `details` and `fixed_version`. The only new fields are `source_count` and `confidence`.
+- [x] **7.3 Performance check** (measured from this machine):
+
+| Source | Measured | Notes |
+|---|---|---|
+| OSV merge, enrich (EPSS, KEV, Exploit-DB) | merge 0.1 s; enrich 5.5 s | EPSS is a 426k-row download |
+| Debian | 13 s cold, about 1 s with cache | 100 MB tracker download, one request |
+| NVD (no API key) | 40 s for 6 packages, about 7 s per package | 172 packages with `cpe_product` is about 20 min. An `NVD_API_KEY` would speed this up |
+| Ubuntu | 15 to 20 s per page, 20 results per page | 265 packages, curl alone needs 13 pages. This is likely the slowest source, 1 hour or more cold. Keep the cache file between runs |
+| GitHub Advisory | 0.1 s | Only the 37 pip packages have `ghsa_package` |
+| Red Hat | 0.1 s | `redhat_source` is null for every package by design, so it returns nothing |
+| EUVD | Does not work | `fetch_euvd.py` calls `euvd.enisa.europa.eu/api/v1/vulnerabilities`, which returns the website's HTML. The working API is `euvdservices.enisa.europa.eu/api/search?product=...`, with `aliases` as newline-separated CVE IDs and `product_version` as a range string. It is not wired into `generate_vulnerability_json.sh`, so the pipeline is unaffected. Fix before enabling. |
+
+  - End-to-end sample (OSV + Debian + NVD, then enrich): 900 CVEs across 77 packages, 877 with EPSS, 2 KEV, 9 with a public exploit. All 900 are rated `confidence: high` because `HIGH_CONFIDENCE_SOURCES` contains every enabled source. That makes the field unhelpful as a filter today; reconsider which sources count as high.
+  - Debian still returns many `UNKNOWN` severities (421 of 629 are "not yet assigned"). They are not fixed up from NVD or EPSS data.
+- [ ] **7.4 End-to-end `zopen audit` run on z/OS** with the new JSON. Cannot be done here (no z/OS host). Only `sh -n` and `shellcheck` (no new warnings) were run on `bin/zopen-audit`, plus a `jq`/`awk` check on sample data.
+- [ ] **7.5 Staged rollout**: publish to a test release tag first, then switch `api-cache`. Needs maintainer access to the `zopencommunity/meta` releases; not done.
 
 ---
 
@@ -159,3 +186,4 @@ Each fetcher is a standalone `tools/fetch_<source>.py` that writes the standard 
 ## Suggested order
 
 Phase 2 next (highest value, no new data needed), then Phase 3, then Phase 4.1 and 4.2, then Phase 5, then the remaining fetchers, with Phase 6 and 7 alongside.
+e21

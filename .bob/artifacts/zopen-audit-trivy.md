@@ -59,6 +59,9 @@ flowchart LR
 | `--trivy-only` | Use only Trivy and skip the remote cache. Fails if Trivy cannot be installed. |
 | `--trivy-severity <LIST>` | Comma-separated severities. The default is `UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL`. Only letters and commas are accepted. |
 | `--trivy-offline` | Run Trivy with `--skip-db-update --offline-scan`. |
+| `--kev-only` | Report only vulnerabilities listed in the CISA Known Exploited Vulnerabilities catalog. |
+| `--show-epss` | Show the EPSS exploit probability, when known, at the start of the Details column. |
+| `--sort-epss` | Sort each package's findings by EPSS probability, highest first. Entries without EPSS sort last. |
 
 ### 4.2 Flow
 
@@ -84,7 +87,7 @@ trivy fs --quiet --format json --scanners vuln \
   --timeout 5m --output <tmp>.json  <package dir>
 ```
 
-- The results are converted with `jq` into the same 3-column tab-separated format as the cache: `severity<TAB>id<TAB>details`.
+- The results are converted with `jq` into the same 5-column tab-separated format as the cache: `severity<TAB>id<TAB>kev<TAB>epss<TAB>details`. Trivy has no KEV or EPSS data, so those columns are `0` and `-`.
 - Details are built as `PkgName InstalledVersion: Title`, plus `(fixed in X)` when Trivy reports a fix.
 - Trivy `UNKNOWN` severity is mapped to `LOW`.
 - Cache entries also gain `(fixed in X)` when the cache provides a `fixed_version`.
@@ -103,6 +106,9 @@ trivy fs --quiet --format json --scanners vuln \
 ```
 
 - The Details column dynamically stretches to fill the remainder of the terminal width (with a minimum of 20 characters), allowing the entire table to fit the screen.
+- Findings from the cache and from Trivy are deduplicated by CVE ID. The cache entry is kept, because it carries the KEV and EPSS data.
+- A `[KEV]` prefix in Details marks a vulnerability that is known to be exploited. The prefix appears whenever the cache has `kev: true`. `--show-epss` adds `[EPSS nn.nn%]`.
+- The `kev`, `epss` and `source` fields are optional. When the cache does not contain them, the output is the same as before.
 - With `--upgrade`, a Status column shows `Latest`, `Resolved` or `Unresolved`.
 
 ### 4.5 Usage
@@ -115,6 +121,8 @@ zopen audit --trivy-severity HIGH,CRITICAL    # filter Trivy findings
 zopen audit --trivy-offline                   # no Trivy DB update
 zopen audit --upgrade                         # offer upgrades; shows resolved/unresolved
 zopen audit --remove                          # offer removal of vulnerable packages
+zopen audit --kev-only                        # only known exploited vulnerabilities
+zopen audit --show-epss --sort-epss           # show EPSS, most likely to be exploited first
 ```
 
 ## 5. Server side
