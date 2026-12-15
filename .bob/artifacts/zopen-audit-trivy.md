@@ -115,6 +115,7 @@ trivy fs --quiet --format json --scanners vuln \
 
 ```sh
 zopen audit                                   # cache + Trivy (auto-installs Trivy)
+zopen audit curl vim                          # scan specific packages only
 zopen audit --no-trivy                        # cache only
 zopen audit --trivy-only                      # Trivy only
 zopen audit --trivy-severity HIGH,CRITICAL    # filter Trivy findings

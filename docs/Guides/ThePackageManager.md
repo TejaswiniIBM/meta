@@ -69,6 +69,9 @@ zopen upgrade
 
 ```bash
 zopen audit
+
+# Scan specific packages only
+zopen audit curl vim
 ```
 
 You can also run live on-host vulnerability scanning with Aqua Security Trivy (if installed) using:

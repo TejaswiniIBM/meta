@@ -23,7 +23,7 @@ printHelp()
 ${ME} is a utility for zopen community to check for vulnerabilities
 in your installed packages.
 
-Usage: ${ME} [OPTION]
+Usage: ${ME} [OPTION] [PACKAGE] ...
 
 Options:
   -v, --verbose             run in verbose mode.
@@ -39,7 +39,8 @@ Options:
   --sort-epss               sort the findings of each package by EPSS probability, highest first.
 
 Examples:
-  zopen audit       check for vulnerabilities in all installed packages
+  zopen audit               check for vulnerabilities in all installed packages
+  zopen audit curl vim      check for vulnerabilities in specified packages only
 
 Report bugs at https://github.com/zopencommunity/meta/issues.
 
@@ -59,6 +60,7 @@ trivy_offline=false
 kev_only=false
 show_epss=false
 sort_epss=false
+chosenRepos=""
 
 while [ $# -gt 0 ]; do
   printVerbose "Parsing option: $1"
@@ -123,8 +125,11 @@ while [ $# -gt 0 ]; do
     # shellcheck disable=SC2034
     debug=true
     ;;
+  -*)
+    printError "Invalid option specified: $1"
+    ;;
   *)
-    printError "Invalid option specified."
+    chosenRepos="${chosenRepos} $1"
     ;;
   esac
   shift
@@ -257,9 +262,30 @@ moderate_vulns=0
 high_vulns=0
 critical_vulns=0
 
-# Check for CVEs in all installed projects
-installed_packages=$(cd "${ZOPEN_PKGINSTALL}" && zosfind ./*/. ! -name . -prune -type l)
-printVerbose "Found all installed packages."
+# Check for CVEs in installed projects
+if [ -n "${chosenRepos}" ]; then
+  installed_packages=""
+  for repo in ${chosenRepos}; do
+    if [ ! -d "${ZOPEN_PKGINSTALL}/${repo}" ] || [ ! -e "${ZOPEN_PKGINSTALL}/${repo}/${repo}/.active" ]; then
+      printWarning "Package '${repo}' is not installed; skipping."
+      continue
+    fi
+    if [ -z "${installed_packages}" ]; then
+      installed_packages="${repo}"
+    else
+      installed_packages="${installed_packages}
+${repo}"
+    fi
+  done
+  if [ -z "${installed_packages}" ]; then
+    printInfo "No matching installed packages found to scan."
+    exit 0
+  fi
+  printVerbose "Scanning specified packages: ${chosenRepos}"
+else
+  installed_packages=$(cd "${ZOPEN_PKGINSTALL}" && zosfind ./*/. ! -name . -prune -type l)
+  printVerbose "Found all installed packages."
+fi
 
 # Variables for --upgrade flag
 upgradeable_vuln_pkgs=""
