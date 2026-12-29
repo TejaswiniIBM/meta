@@ -268,9 +268,11 @@ critical_vulns=0
 # Check for CVEs in installed projects
 if [ -n "${chosenRepos}" ]; then
   installed_packages=""
+  has_not_installed=false
   for repo in ${chosenRepos}; do
     if [ ! -d "${ZOPEN_PKGINSTALL}/${repo}" ] || [ ! -e "${ZOPEN_PKGINSTALL}/${repo}/${repo}/.active" ]; then
-      printWarning "Package '${repo}' is not installed; skipping."
+      printError "Package or tool '${repo}' is not installed."
+      has_not_installed=true
       continue
     fi
     if [ -z "${installed_packages}" ]; then
@@ -281,8 +283,7 @@ ${repo}"
     fi
   done
   if [ -z "${installed_packages}" ]; then
-    printInfo "No matching installed packages found to scan."
-    exit 0
+    exit 1
   fi
   printVerbose "Scanning specified packages: ${chosenRepos}"
 else
@@ -324,11 +325,38 @@ while IFS= read -r repo; do
     printVerbose "metadata.json not found for '${repo}'; proceeding with direct CVE scanning"
   fi
 
-  # Fetch CVEs using the release timestamp from the vulnerabilities JSON if available
+  # Fetch CVEs from the vulnerability DB cache (supports both vulnerability-ID indexed and legacy schema)
   cves=""
-  if [ -n "${release}" ] && [ -n "${JSON_CVE_CACHE}" ] && [ -f "${JSON_CVE_CACHE}" ]; then
-    # kev and epss are optional fields: they print as "0" and "-" when absent
-    cves=$(jq -cr '.["'$repo'"] // {} | .["'$release'"] // {} | .CVEs? // [] | .[] | [.severity, .id, (if .kev == true then "1" else "0" end), (if .epss != null then (((.epss * 10000 | round) / 100) | tostring) else "-" end), (if .fixed_version and .fixed_version != "" then .details + " (fixed in " + .fixed_version + ")" else .details end)] | @tsv' "$JSON_CVE_CACHE" 2>/dev/null)
+  if [ -n "${JSON_CVE_CACHE}" ] && [ -f "${JSON_CVE_CACHE}" ]; then
+    # Check if DB is indexed by vulnerability ID
+    is_vuln_id_db=$(jq -cr 'if (type == "object" and (keys[0]? | (startswith("CVE-") or startswith("GHSA-") or startswith("DSA-") or startswith("USN-") or startswith("RHSA-")))) then "true" else "false" end' "$JSON_CVE_CACHE" 2>/dev/null)
+    if [ "$is_vuln_id_db" = "true" ]; then
+      cves=$(jq -cr --arg pkg "$repo" '
+        to_entries[] | .value as $v |
+        select(
+          any($v.affected[]?; .package == $pkg or .name == $pkg or (.cpe? and (.cpe | test(":" + $pkg + ":"))))
+        ) |
+        [
+          $v.severity,
+          $v.id,
+          (if $v.kev == true then "1" else "0" end),
+          (if $v.epss != null then (((($v.epss * 10000 | round) / 100) | tostring)) else "-" end),
+          (
+            ([$v.affected[]? | select(.package == $pkg or .name == $pkg)][0] as $aff |
+             if ($aff.fixed_version and $aff.fixed_version != "") then
+               (($v.details // $v.description // "") + " (fixed in " + $aff.fixed_version + ")")
+             elif ($v.fixed_version and $v.fixed_version != "") then
+               (($v.details // $v.description // "") + " (fixed in " + $v.fixed_version + ")")
+             else
+               ($v.details // $v.description // "")
+             end) // ($v.details // $v.description // "")
+          )
+        ] | @tsv
+      ' "$JSON_CVE_CACHE" 2>/dev/null)
+    elif [ -n "${release}" ]; then
+      # Legacy package-keyed schema
+      cves=$(jq -cr '.["'$repo'"] // {} | .["'$release'"] // {} | .CVEs? // [] | .[] | [.severity, .id, (if .kev == true then "1" else "0" end), (if .epss != null then (((.epss * 10000 | round) / 100) | tostring) else "-" end), (if .fixed_version and .fixed_version != "" then .details + " (fixed in " + .fixed_version + ")" else .details end)] | @tsv' "$JSON_CVE_CACHE" 2>/dev/null)
+    fi
   fi
 
   # Run local Trivy scan if enabled
@@ -385,7 +413,11 @@ while IFS= read -r repo; do
         upgradeable_vuln_pkgs="${upgradeable_vuln_pkgs}  ${repo}"
       fi
       num_upgradeable=$((num_upgradeable + 1))
-      latest_release_vulns=$(jq -cr '.["'$repo'"] | .["'$latest_release'"] // {} | .CVEs? // [] | .[] | .id' $JSON_CVE_CACHE)
+      if [ "$is_vuln_id_db" = "true" ]; then
+        latest_release_vulns=$(jq -cr --arg pkg "$repo" 'to_entries[] | .value as $v | select(any($v.affected[]?; .package == $pkg or .name == $pkg)) | .id' "$JSON_CVE_CACHE" 2>/dev/null)
+      else
+        latest_release_vulns=$(jq -cr '.["'$repo'"] | .["'$latest_release'"] // {} | .CVEs? // [] | .[] | .id' "$JSON_CVE_CACHE" 2>/dev/null)
+      fi
     fi
   fi
   # Variables for change in vulnerabilities when upgrading to latest version

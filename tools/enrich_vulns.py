@@ -136,47 +136,72 @@ def _cve_keys(entry: Dict[str, Any]) -> Iterable[str]:
             yield cand.upper()
 
 
+def enrich_single_entry(
+    entry: Dict[str, Any],
+    counts: Dict[str, int],
+    kev: Optional[Dict[str, Dict[str, Any]]] = None,
+    epss: Optional[Dict[str, Dict[str, float]]] = None,
+    exploitdb: Optional[Dict[str, List[str]]] = None,
+) -> None:
+    counts["entries"] += 1
+    keys = list(_cve_keys(entry))
+
+    if kev:
+        hit = next((kev[k] for k in keys if k in kev), None)
+        if hit:
+            entry["kev"] = True
+            entry.update(hit)
+            counts["kev"] += 1
+
+    if epss:
+        hits = [epss[k] for k in keys if k in epss]
+        if hits:
+            best = max(hits, key=lambda h: h["epss"])
+            entry["epss"] = best["epss"]
+            entry["epss_percentile"] = best["epss_percentile"]
+            counts["epss"] += 1
+
+    if exploitdb:
+        ids: List[str] = []
+        for k in keys:
+            for edb_id in exploitdb.get(k, []):
+                if edb_id not in ids:
+                    ids.append(edb_id)
+        if ids:
+            entry["exploit_available"] = True
+            entry["exploit_db_ids"] = ids
+            counts["exploitdb"] += 1
+
+
 def enrich_vuln_data(
     vuln_data: Dict[str, Any],
     kev: Optional[Dict[str, Dict[str, Any]]] = None,
     epss: Optional[Dict[str, Dict[str, float]]] = None,
     exploitdb: Optional[Dict[str, List[str]]] = None,
 ) -> Dict[str, int]:
-    """Enriches vuln_data in place. Returns counts of entries touched per feed."""
+    """
+    Enriches vuln_data in place.
+    Supports both Vulnerability-ID-indexed schema and legacy release-indexed schema.
+    Returns counts of entries touched per feed.
+    """
     counts = {"entries": 0, "kev": 0, "epss": 0, "exploitdb": 0}
-    for releases in vuln_data.values():
-        if not isinstance(releases, dict):
-            continue
-        for rel_info in releases.values():
-            for entry in rel_info.get("CVEs", []):
-                counts["entries"] += 1
-                keys = list(_cve_keys(entry))
+    if not vuln_data:
+        return counts
 
-                if kev:
-                    hit = next((kev[k] for k in keys if k in kev), None)
-                    if hit:
-                        entry["kev"] = True
-                        entry.update(hit)
-                        counts["kev"] += 1
-
-                if epss:
-                    hits = [epss[k] for k in keys if k in epss]
-                    if hits:
-                        best = max(hits, key=lambda h: h["epss"])
-                        entry["epss"] = best["epss"]
-                        entry["epss_percentile"] = best["epss_percentile"]
-                        counts["epss"] += 1
-
-                if exploitdb:
-                    ids: List[str] = []
-                    for k in keys:
-                        for edb_id in exploitdb.get(k, []):
-                            if edb_id not in ids:
-                                ids.append(edb_id)
-                    if ids:
-                        entry["exploit_available"] = True
-                        entry["exploit_db_ids"] = ids
-                        counts["exploitdb"] += 1
+    first_key = next(iter(vuln_data.keys()))
+    # Check if dataset is indexed by Vulnerability ID (top-level keys are CVE/GHSA IDs)
+    if CVE_RE.match(first_key) or first_key.startswith(("CVE-", "GHSA-", "DSA-", "USN-", "RHSA-")):
+        for entry in vuln_data.values():
+            if isinstance(entry, dict):
+                enrich_single_entry(entry, counts, kev, epss, exploitdb)
+    else:
+        # Legacy release-indexed schema
+        for releases in vuln_data.values():
+            if not isinstance(releases, dict):
+                continue
+            for rel_info in releases.values():
+                for entry in rel_info.get("CVEs", []):
+                    enrich_single_entry(entry, counts, kev, epss, exploitdb)
     return counts
 
 

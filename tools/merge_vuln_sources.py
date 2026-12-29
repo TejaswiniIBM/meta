@@ -81,6 +81,13 @@ def parse_args() -> argparse.Namespace:
              "--source nvd=nvd.json. May be repeated; merged after OSV and Trivy."
     )
     parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=["id-indexed", "legacy"],
+        default="id-indexed",
+        help="Output database format: 'id-indexed' (vulnerability-ID indexed unified DB) or 'legacy' (project/release indexed)"
+    )
+    parser.add_argument(
         "--output-file",
         dest="output_file",
         required=True,
@@ -498,13 +505,26 @@ def main() -> int:
     merged_data = merge_n_datasets(datasets)
 
     # Apply inclusions and exclusions
-    final_data = apply_exclusions_and_inclusions(
+    final_legacy_data = apply_exclusions_and_inclusions(
         merged_data,
         exclude_json,
         include_json,
         releases_data,
         verbose=args.verbose
     )
+
+    if args.output_format == "id-indexed":
+        try:
+            from vulnintel.model import convert_legacy_to_vuln_id_db
+            final_data = convert_legacy_to_vuln_id_db(final_legacy_data)
+        except ImportError:
+            parent_dir = os.path.dirname(os.path.abspath(__file__))
+            if parent_dir not in sys.path:
+                sys.path.insert(0, parent_dir)
+            from vulnintel.model import convert_legacy_to_vuln_id_db
+            final_data = convert_legacy_to_vuln_id_db(final_legacy_data)
+    else:
+        final_data = final_legacy_data
 
     # Write output
     atomic_write_json(args.output_file, final_data)

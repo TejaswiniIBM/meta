@@ -149,7 +149,7 @@ class Vulnerability:
             severity=entry.get("severity", "UNKNOWN"),
             aliases=list(entry.get("aliases") or []),
             cvss_score=entry.get("cvss_score"),
-            description=entry.get("details", ""),
+            description=entry.get("details", entry.get("description", "")),
             affected_versions=list(entry.get("affected_versions") or []),
             fixed_versions=fixed,
             references=list(entry.get("references") or []),
@@ -161,3 +161,183 @@ class Vulnerability:
             severity_sources=dict(entry.get("severity_sources") or {}),
             raw={"publish": {k: entry[k] for k in publish_keys if k in entry}},
         )
+
+    # -------------------------------------------------------- vuln ID DB format
+
+    def to_vuln_db_entry(self) -> Dict[str, Any]:
+        """
+        Serializes into the Vulnerability-ID-indexed database schema.
+        Keyed at the top level by canonical vulnerability ID.
+        """
+        canonical_id = self.canonical_id
+        entry: Dict[str, Any] = {
+            "id": canonical_id,
+            "severity": self.severity,
+            "description": self.description or "",
+            "sources": [s.lower() for s in self.sources] if self.sources else ([self.source.lower()] if self.source else []),
+            "source": ",".join(s.lower() for s in self.sources),
+        }
+        aliases = [a for a in self.aliases if a != canonical_id]
+        if self.id != canonical_id and self.id not in aliases:
+            aliases.append(self.id)
+        if aliases:
+            entry["aliases"] = aliases
+        if self.cvss_score is not None:
+            entry["cvss_score"] = self.cvss_score
+        if self.published:
+            entry["published"] = self.published
+        if self.modified:
+            entry["modified"] = self.modified
+        if self.references:
+            entry["references"] = list(self.references)
+        if len(self.severity_sources) > 1:
+            entry["severity_sources"] = dict(self.severity_sources)
+            if len(set(self.severity_sources.values())) > 1:
+                entry["severity_conflict"] = True
+        if self.kev:
+            entry["kev"] = True
+        if self.epss_score is not None:
+            entry["epss"] = self.epss_score
+        if self.exploit_available:
+            entry["exploit_available"] = True
+        for key, value in self.raw.get("publish", {}).items():
+            entry[key] = value
+
+        affected_pkg: Dict[str, Any] = {}
+        if self.package:
+            affected_pkg["package"] = self.package
+        if self.fixed_versions:
+            affected_pkg["fixed_version"] = ", ".join(self.fixed_versions)
+        if self.affected_versions:
+            affected_pkg["affected_versions"] = list(self.affected_versions)
+
+        entry["affected"] = [affected_pkg] if affected_pkg else []
+        return entry
+
+    @classmethod
+    def from_vuln_db_entry(cls, entry: Dict[str, Any], package: str = "") -> "Vulnerability":
+        """Reads an entry from the Vulnerability-ID-indexed database schema."""
+        sources = [s.strip().upper() for s in str(entry.get("source") or "").split(",") if s.strip()]
+        if not sources and isinstance(entry.get("sources"), list):
+            sources = [str(s).strip().upper() for s in entry["sources"] if s]
+
+        affected = entry.get("affected", [])
+        pkg_name = package
+        affected_vers: List[str] = list(entry.get("affected_versions") or [])
+        fixed_vers: List[str] = []
+        if entry.get("fixed_version"):
+            fixed_vers.extend([v.strip() for v in str(entry["fixed_version"]).split(",") if v.strip()])
+
+        for aff in affected:
+            if isinstance(aff, dict):
+                if not pkg_name and aff.get("package"):
+                    pkg_name = aff["package"]
+                if aff.get("affected_versions"):
+                    affected_vers.extend(aff["affected_versions"])
+                if aff.get("fixed_version"):
+                    fixed_vers.extend([v.strip() for v in str(aff["fixed_version"]).split(",") if v.strip()])
+
+        publish_keys = ("kev_date_added", "kev_ransomware", "epss_percentile", "exploit_db_ids", "installed_version")
+        return cls(
+            id=entry["id"],
+            package=pkg_name,
+            source=sources[0] if sources else "",
+            sources=sources,
+            severity=entry.get("severity", "UNKNOWN"),
+            aliases=list(entry.get("aliases") or []),
+            cvss_score=entry.get("cvss_score"),
+            description=entry.get("description", entry.get("details", "")),
+            affected_versions=list(dict.fromkeys(affected_vers)),
+            fixed_versions=list(dict.fromkeys(fixed_vers)),
+            references=list(entry.get("references") or []),
+            published=entry.get("published") or None,
+            modified=entry.get("modified") or None,
+            epss_score=entry.get("epss"),
+            kev=bool(entry.get("kev")),
+            exploit_available=bool(entry.get("exploit_available")),
+            severity_sources=dict(entry.get("severity_sources") or {}),
+            raw={"publish": {k: entry[k] for k in publish_keys if k in entry}},
+        )
+
+
+def convert_legacy_to_vuln_id_db(legacy_data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """
+    Converts legacy project -> release -> CVEs dataset into Vulnerability-ID-indexed database.
+    Combines affected packages and merges multi-source vulnerability definitions.
+    """
+    db: Dict[str, Dict[str, Any]] = {}
+    for project, releases in legacy_data.items():
+        if not isinstance(releases, dict):
+            continue
+        for rel_ts, rel_info in releases.items():
+            for cve in rel_info.get("CVEs", []):
+                cve_id = cve.get("id")
+                if not cve_id:
+                    continue
+                canonical_id = cve_id.upper() if CVE_RE.match(cve_id) else cve_id
+                for alias in cve.get("aliases") or []:
+                    if isinstance(alias, str) and CVE_RE.match(alias):
+                        canonical_id = alias.upper()
+                        break
+
+                if canonical_id not in db:
+                    db[canonical_id] = {
+                        "id": canonical_id,
+                        "severity": (cve.get("severity") or "UNKNOWN").strip().upper(),
+                        "description": (cve.get("details") or cve.get("description") or "").strip(),
+                        "sources": [s.strip().lower() for s in str(cve.get("source") or "").split(",") if s.strip()],
+                        "source": cve.get("source") or "",
+                        "published": cve.get("published") or "",
+                        "affected": [],
+                    }
+                    if cve.get("aliases"):
+                        db[canonical_id]["aliases"] = list(cve["aliases"])
+                    if cve.get("references"):
+                        db[canonical_id]["references"] = list(cve["references"])
+                    if cve.get("cvss_score") is not None:
+                        db[canonical_id]["cvss_score"] = cve["cvss_score"]
+                    if cve.get("kev"):
+                        db[canonical_id]["kev"] = True
+                    if cve.get("epss") is not None:
+                        db[canonical_id]["epss"] = cve["epss"]
+                    if cve.get("exploit_available"):
+                        db[canonical_id]["exploit_available"] = True
+                    for k in ("kev_date_added", "kev_ransomware", "epss_percentile", "exploit_db_ids"):
+                        if k in cve:
+                            db[canonical_id][k] = cve[k]
+                else:
+                    existing = db[canonical_id]
+                    existing_sev = existing.get("severity", "UNKNOWN")
+                    new_sev = (cve.get("severity") or "UNKNOWN").strip().upper()
+                    existing["severity"] = higher_severity(existing_sev, new_sev)
+
+                    existing_desc = existing.get("description", "")
+                    new_desc = (cve.get("details") or cve.get("description") or "").strip()
+                    if len(new_desc) > len(existing_desc):
+                        existing["description"] = new_desc
+
+                    for src in str(cve.get("source") or "").split(","):
+                        src = src.strip().lower()
+                        if src and src not in existing.get("sources", []):
+                            existing.setdefault("sources", []).append(src)
+                    existing["source"] = ",".join(existing.get("sources", []))
+
+                # Add affected package information
+                aff_entry: Dict[str, Any] = {"package": project}
+                if cve.get("fixed_version"):
+                    aff_entry["fixed_version"] = cve["fixed_version"]
+                if cve.get("affected_versions"):
+                    aff_entry["affected_versions"] = list(cve["affected_versions"])
+
+                existing_affs = db[canonical_id].setdefault("affected", [])
+                matching_aff = next((a for a in existing_affs if a.get("package") == project), None)
+                if not matching_aff:
+                    existing_affs.append(aff_entry)
+                else:
+                    if aff_entry.get("fixed_version") and not matching_aff.get("fixed_version"):
+                        matching_aff["fixed_version"] = aff_entry["fixed_version"]
+                    if aff_entry.get("affected_versions"):
+                        comb = set(matching_aff.get("affected_versions", [])) | set(aff_entry["affected_versions"])
+                        matching_aff["affected_versions"] = list(comb)
+
+    return db
