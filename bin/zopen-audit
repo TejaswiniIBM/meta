@@ -205,6 +205,7 @@ trivyScanPackage()
   _pkg="$1"
   _dir="$2"
   _out="${TMPDIR:-/tmp}/zopen-audit-trivy.$$.${_pkg}.json"
+  _err="${_out}.err"
 
   trivy fs \
     --quiet \
@@ -215,13 +216,15 @@ trivyScanPackage()
     --cache-dir "${ZOPEN_ROOTFS}/var/cache/trivy" \
     --timeout 5m \
     --output "${_out}" \
-    "${_dir}" >/dev/null 2>&1
+    "${_dir}" >/dev/null 2>"${_err}"
   _rc=$?
   if [ ${_rc} -ne 0 ] || ! jq -e . "${_out}" >/dev/null 2>&1; then
-    printVerbose "Trivy scan failed for ${_pkg} (rc=${_rc})"
-    rm -f "${_out}"
+    # stdout of this function is parsed as findings, so log to stderr
+    printVerbose "Trivy scan failed for ${_pkg} (rc=${_rc}): $(grep -E 'FATAL|ERROR' "${_err}" 2>/dev/null | tail -1)" >&2
+    rm -f "${_out}" "${_err}"
     return 1
   fi
+  rm -f "${_err}"
 
   # Emit the 5-column TSV that the loop consumes:
   # severity <TAB> id <TAB> kev (0/1) <TAB> epss (percent, or "-") <TAB> details
